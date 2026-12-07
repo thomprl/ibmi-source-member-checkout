@@ -14,6 +14,11 @@ export interface CheckedOutMember {
   lastCheckedAt?: string;
   remoteHashAtCheckout: string;
   status: CheckoutStatus;
+  /**
+   * For a conflict: false when only the IBM i copy changed (the local copy is
+   * as checked out, so re-checkout loses nothing). Missing means both changed.
+   */
+  localChanged?: boolean;
 }
 
 export type CheckoutStatus =
@@ -35,12 +40,22 @@ export interface CheckoutIndex {
 
 export interface RefreshTally {
   inSync: number;
+  /** Local changes only. */
   modified: number;
+  /** Changed on the IBM i only. */
+  remoteChanged: number;
+  /** Changed locally and on the IBM i. */
   conflict: number;
   missing: number;
   localOnly: number;
   localMissing: number;
   errors: number;
+  /** Not checked because the refresh was cancelled. */
+  skipped: number;
+}
+
+export function emptyRefreshTally(): RefreshTally {
+  return { inSync: 0, modified: 0, remoteChanged: 0, conflict: 0, missing: 0, localOnly: 0, localMissing: 0, errors: 0, skipped: 0 };
 }
 
 /** A file in the checkout folder that isn't in the checkout index. */
@@ -86,7 +101,18 @@ export function sanitizeSystemName(system: string): string {
   return system.replace(/[\\/:*?"<>|]/g, "_");
 }
 
+/** The member and its type for messages, e.g. PAYROLL.SQLRPGLE. */
+export function formatMemberName(entry: { memberName: string; extension: string }): string {
+  return `${entry.memberName}.${entry.extension}`.toUpperCase();
+}
+
+/** The member for messages and logs, e.g. MYLIB/QRPGLESRC(PAYROLL.SQLRPGLE). */
 export function formatMemberPath(entry: CheckedOutMember): string {
+  return `${entry.library}/${entry.sourceFile}(${formatMemberName(entry)})`;
+}
+
+/** The member as IBM i commands take it, e.g. MYLIB/QRPGLESRC(PAYROLL). */
+export function formatQsysPath(entry: CheckedOutMember): string {
   return `${entry.library}/${entry.sourceFile}(${entry.memberName})`;
 }
 

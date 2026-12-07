@@ -9,3 +9,5 @@ node_modules/**
 **/*.ts
 **/*.map
 plans/**
+TESTING.md
+test/**

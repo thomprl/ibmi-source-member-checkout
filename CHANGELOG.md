@@ -1,5 +1,24 @@
 # Change Log
 
+# 1.0.5
+
+**New**
+- **Optional three-way merge.** Turn on `ibmi-checkout.threeWayMerge` in the extension settings and Merge Back opens VS Code's merge editor when the IBM i member changed. Saving the result updates both the IBM i and your local file.
+- **Compare with Remote (Two-Way Diff)** in the right-click menu always opens the plain diff.
+- **Upload checks the source first.** Lines too long for the source file and characters the CCSID can't store are listed before anything is sent.
+- **Upload keeps source dates** when Enable Source Dates is on in Code for IBM i.
+- **Upload checks the IBM i member first.** If it changed since your checkout or last upload, you can review, overwrite or cancel. Previously it was overwritten.
+- **Upload reads the member back** and reports anything cut off or changed.
+- **Faster batches.** Checkouts and refreshes handle several members at once (`ibmi-checkout.parallelTransfers`, default 3). Refreshes can be cancelled.
+
+**Improved**
+- A single upload only asks for confirmation when there's something to warn about.
+- Upload and Run Action offer to save unsaved changes first.
+- Saving a member straight to the IBM i (e.g. the IBM i side of the diff) refreshes its status in the panel.
+- The upload shows its progress in the status bar.
+- Messages show the member type, e.g. `MYLIB/QRPGLESRC(PAYROLL.SQLRPGLE)`.
+- Refresh says what changed: **local changes**, **changed on the IBM i**, or **changed locally and on the IBM i**, with what to do next.
+
 # 1.0.4
 - Files created in the checkout folder outside the extension (for example by an AI assistant) can now be added to your checkouts and created on the IBM i.
   - **Scan for New Local Files...** (Command Palette, or the **...** menu on the Checked Out Members panel) lists files that aren't checked out yet; the library, source file, member and type come from the folder and file names.

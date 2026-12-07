@@ -2,7 +2,7 @@
   "name": "ibmi-source-member-checkout",
   "displayName": "IBMi Source Member Checkout",
   "description": "Check out, track, and merge IBM i source members with a safe diff-based workflow. Works with Code for IBM i.",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "publisher": "RickyThompson",
   "license": "GPL-3.0",
   "icon": "images/icon.png",
@@ -74,6 +74,12 @@
         "title": "Merge Back to IBM i",
         "category": "IBM i Checkout",
         "icon": "$(diff)"
+      },
+      {
+        "command": "ibmi-checkout.compareWithRemote",
+        "title": "Compare with Remote (Two-Way Diff)",
+        "category": "IBM i Checkout",
+        "icon": "$(git-compare)"
       },
       {
         "command": "ibmi-checkout.openLocalFile",
@@ -219,33 +225,118 @@
     ],
     "menus": {
       "commandPalette": [
-        { "command": "ibmi-checkout.checkoutMember", "when": "false" },
-        { "command": "ibmi-checkout.checkoutAllMembers", "when": "false" },
-        { "command": "ibmi-checkout.mergeBack", "when": "false" },
-        { "command": "ibmi-checkout.openLocalFile", "when": "false" },
-        { "command": "ibmi-checkout.refreshRemote", "when": "false" },
-        { "command": "ibmi-checkout.discardCheckout", "when": "false" },
-        { "command": "ibmi-checkout.copyMemberPath", "when": "false" },
-        { "command": "ibmi-checkout.refreshView", "when": "false" },
-        { "command": "ibmi-checkout.selectForCompare", "when": "false" },
-        { "command": "ibmi-checkout.compareWithActive", "when": "false" },
-        { "command": "ibmi-checkout.compareWithSelected", "when": "false" },
-        { "command": "ibmi-checkout.compareWithLocalFile", "when": "false" },
-        { "command": "ibmi-checkout.compareWithIfsFile", "when": "false" },
-        { "command": "ibmi-checkout.compareWithMember", "when": "false" },
-        { "command": "ibmi-checkout.revealInExplorer", "when": "false" },
-        { "command": "ibmi-checkout.runAction", "when": "false" },
-        { "command": "ibmi-checkout.openRemoteFile", "when": "false" },
-        { "command": "ibmi-checkout.uploadToRemote", "when": "false" },
-        { "command": "ibmi-checkout.recheckout", "when": "false" },
-        { "command": "ibmi-checkout.refreshAllRemote", "when": "false" },
-        { "command": "ibmi-checkout.refreshLibraryRemote", "when": "false" },
-        { "command": "ibmi-checkout.refreshSourceFileRemote", "when": "false" },
-        { "command": "ibmi-checkout.expandAll", "when": "false" },
-        { "command": "ibmi-checkout.search", "when": "false" },
-        { "command": "ibmi-checkout.clearSearch", "when": "false" },
-        { "command": "ibmi-checkout.createOnRemote", "when": "false" },
-        { "command": "ibmi-checkout.scanForNewFiles", "when": "code-for-ibmi:connected" }
+        {
+          "command": "ibmi-checkout.checkoutMember",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.checkoutAllMembers",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.mergeBack",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.compareWithRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.openLocalFile",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.refreshRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.discardCheckout",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.copyMemberPath",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.refreshView",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.selectForCompare",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.compareWithActive",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.compareWithSelected",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.compareWithLocalFile",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.compareWithIfsFile",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.compareWithMember",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.revealInExplorer",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.runAction",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.openRemoteFile",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.uploadToRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.recheckout",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.refreshAllRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.refreshLibraryRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.refreshSourceFileRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.expandAll",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.search",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.clearSearch",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.createOnRemote",
+          "when": "false"
+        },
+        {
+          "command": "ibmi-checkout.scanForNewFiles",
+          "when": "code-for-ibmi:connected"
+        }
       ],
       "view/item/context": [
         {
@@ -286,6 +377,11 @@
         {
           "command": "ibmi-checkout.mergeBack",
           "when": "view == checkoutView && viewItem =~ /^checkout/ && viewItem != checkout-local-only && viewItem != checkout-local-missing && !listMultiSelection",
+          "group": "2_merge@1"
+        },
+        {
+          "command": "ibmi-checkout.compareWithRemote",
+          "when": "view == checkoutView && viewItem =~ /^checkout/ && viewItem != checkout-local-only && viewItem != checkout-local-missing && viewItem != checkout-remote-missing && !listMultiSelection",
           "group": "2_merge@1"
         },
         {
@@ -443,6 +539,18 @@
           "default": false,
           "description": "Allow checking out source members from protected (read-only) filters. Off by default to prevent accidental edits to protected sources."
         },
+        "ibmi-checkout.parallelTransfers": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10,
+          "markdownDescription": "How many members are downloaded or checked at the same time when checking out, re-checking out or refreshing several members (1–10). 1 does one at a time. Each one uses a channel on the IBM i SSH connection, and many IBM i systems allow about 10, so lower this if you see connection errors. Uploads always run one at a time."
+        },
+        "ibmi-checkout.threeWayMerge": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Merge Back opens a three-way merge, and saving the result updates both your local file and the IBM i member. Off: Merge Back shows a two-way diff.\n\nThe merge editor opens only when the IBM i member changed since your checkout or last upload. The result starts as your local copy, and you tick each IBM i change you want. Closing without saving changes nothing. Saving uploads with source dates when they're turned on for the connection in Code for IBM i; otherwise they're reset. The panel's diff icon always shows the plain two-way diff."
+        },
         "ibmi-checkout.watchForNewFiles": {
           "type": "boolean",
           "default": false,
@@ -455,15 +563,16 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src --ext ts"
+    "lint": "eslint src --ext ts",
+    "test": "npm run compile && node test/concurrency.test.js && node test/sourceCheck.test.js && node test/sourceText.test.js"
   },
   "devDependencies": {
+    "@halcyontech/vscode-ibmi-types": "*",
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
-    "@halcyontech/vscode-ibmi-types": "*",
-    "typescript": "^5.3.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
     "eslint": "^8.56.0",
-    "@typescript-eslint/eslint-plugin": "^6.19.0",
-    "@typescript-eslint/parser": "^6.19.0"
+    "typescript": "^5.3.0"
   }
 }

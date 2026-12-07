@@ -15,9 +15,14 @@ export class CheckoutTreeProvider
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
   private searchTerm = "";
+  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly service: CheckoutService) {
-    service.onDidChange(() => this.refresh());
+    // Batched: parallel checkouts and refreshes change many members in quick succession
+    service.onDidChange(() => {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => this.refresh(), 100);
+    });
   }
 
   refresh(): void {
@@ -227,9 +232,11 @@ export class CheckoutTreeProvider
       case "merged":
         return `merged ${checkedDate}`;
       case "modified":
-        return `local changes pending (checked ${checkedDate})`;
+        return `local changes (checked ${checkedDate})`;
       case "conflict":
-        return `conflict detected ${checkedDate}`;
+        return entry.localChanged === false
+          ? `changed on the IBM i (checked ${checkedDate})`
+          : `changed locally and on the IBM i (checked ${checkedDate})`;
       case "in-sync":
         return `in sync ${checkedDate}`;
       case "remote-missing":

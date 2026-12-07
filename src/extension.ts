@@ -1,19 +1,36 @@
 import * as vscode from "vscode";
-import { CheckoutService } from "./checkoutService";
+import { CheckoutService, RemoteChangedChoice, SourceCheckResult, getParallelTransfers } from "./checkoutService";
+import { SourceLayout, describeProblem } from "./sourceCheck";
+import { mapWithLimit } from "./concurrency";
 import { CheckoutTreeProvider } from "./checkoutTreeProvider";
-import { MergeHandler } from "./mergeHandler";
-import { getInstance, getSystemName, listSourceFileMembers } from "./codeForIBMi";
+import { MergeHandler, threeWayMergeEnabled } from "./mergeHandler";
+import {
+  getInstance,
+  getSystemName,
+  listSourceFileMembers,
+  sourceDatesSupported,
+} from "./codeForIBMi";
 import {
   CheckedOutMember,
   RefreshTally,
   TreeItemType,
   UntrackedFile,
+  formatMemberName,
   formatMemberPath,
+  formatQsysPath,
   isSamePath,
   pathKey,
 } from "./types";
 
 let outputChannel: vscode.OutputChannel;
+let sharedMergeHandler: MergeHandler | undefined;
+
+function getMergeHandler(): MergeHandler {
+  if (!sharedMergeHandler) {
+    throw new Error("The extension hasn't finished starting");
+  }
+  return sharedMergeHandler;
+}
 
 export async function activate(
   context: vscode.ExtensionContext
@@ -25,7 +42,10 @@ export async function activate(
   await service.initialize();
 
   const treeProvider = new CheckoutTreeProvider(service);
-  const mergeHandler = new MergeHandler();
+  const mergeHandler = new MergeHandler(service, outputChannel, context.globalStorageUri);
+  await mergeHandler.initialize();
+  context.subscriptions.push(mergeHandler);
+  sharedMergeHandler = mergeHandler;
 
   const treeView = vscode.window.createTreeView("checkoutView", {
     treeDataProvider: treeProvider,
@@ -49,7 +69,68 @@ export async function activate(
     })
   );
 
+  context.subscriptions.push(watchMemberSaves(service));
+
   registerCommands(context, service, treeProvider, mergeHandler, treeView, newFileWatcher);
+}
+
+/**
+ * Saving a checked-out member straight to the IBM i (the right side of the
+ * two-way diff, or the member opened from Code for IBM i) goes through Code for
+ * IBM i, not this extension. Re-check that member's status afterwards so the
+ * panel isn't stale. The original copy is left alone: the local file may still
+ * differ, and moving the original forward would let the next upload overwrite
+ * the IBM i without asking.
+ */
+function watchMemberSaves(service: CheckoutService): vscode.Disposable {
+  // One check per member at a time; a save during a check queues one more
+  const running = new Map<string, Promise<void>>();
+  const again = new Set<string>();
+
+  const check = (entry: CheckedOutMember): void => {
+    if (running.has(entry.id)) {
+      again.add(entry.id);
+      return;
+    }
+    const run = (async () => {
+      do {
+        again.delete(entry.id);
+        try {
+          const status = await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Window, title: `IBM i: checking ${formatMemberName(entry)}…` },
+            () => service.refreshRemoteStatus(entry)
+          );
+          outputChannel.appendLine(`[save] ${formatMemberPath(entry)}  saved on the IBM i → ${status}`);
+        } catch (err: any) {
+          outputChannel.appendLine(
+            `[save] ${formatMemberPath(entry)}  status check after save failed: ${err.message ?? err}`
+          );
+        }
+      } while (again.has(entry.id));
+    })();
+    running.set(entry.id, run);
+    void run.finally(() => running.delete(entry.id));
+  };
+
+  return vscode.workspace.onDidSaveTextDocument((doc) => {
+    if (doc.uri.scheme !== "member") {
+      return;
+    }
+    const system = getSystemName();
+    // /LIB/SRCFILE/MEMBER.EXT, or /ASP/LIB/SRCFILE/MEMBER.EXT: read from the end
+    const parts = doc.uri.path.split("/").filter(Boolean);
+    if (!system || parts.length < 3) {
+      return;
+    }
+    const n = parts.length;
+    const last = parts[n - 1];
+    const dot = last.lastIndexOf(".");
+    const memberName = dot > 0 ? last.substring(0, dot) : last;
+    const entry = service.findEntry(system, parts[n - 3], parts[n - 2], memberName);
+    if (entry) {
+      check(entry);
+    }
+  });
 }
 
 /**
@@ -176,42 +257,39 @@ function resolveMemberSelections(
   );
 }
 
-/** Counts that don't fit the in-sync/modified/conflict summary, appended to it. */
-function pendingNotes(localOnly: number, localMissing: number): string {
-  return (
-    (localOnly > 0 ? ` ${localOnly} new member(s) are not on the IBM i yet.` : "") +
-    (localMissing > 0 ? ` ${localMissing} local file(s) are missing.` : "")
-  );
-}
+/**
+ * The message after refreshing several members. Lists only the counts that
+ * aren't zero, most urgent first, e.g. "PAYROLL: 2 changed locally and on the
+ * IBM i (use Merge Back), 3 with local changes only (ready to upload), 10 in sync."
+ */
+function showRefreshSummary(prefix: string, tally: RefreshTally): void {
+  const { inSync, modified, remoteChanged, conflict, missing, localOnly, localMissing, errors, skipped } = tally;
+  const parts: string[] = [];
+  const add = (count: number, text: string) => {
+    if (count > 0) {
+      parts.push(`${count} ${text}`);
+    }
+  };
+  add(errors, "couldn't be checked (see the IBM i Checkout output)");
+  add(conflict, "changed locally and on the IBM i (use Merge Back)");
+  add(remoteChanged, "changed on the IBM i only (re-checkout is safe)");
+  add(modified, "with local changes only (ready to upload)");
+  add(missing, "no longer on the IBM i");
+  add(localMissing, "with the local file missing");
+  add(localOnly, "new, not on the IBM i yet");
+  add(inSync, "in sync");
 
-function showGroupRefreshSummary(
-  groupName: string,
-  { modified, conflict, missing, localOnly, localMissing, errors }: RefreshTally
-): void {
-  if (errors > 0 || missing > 0) {
-    vscode.window.showWarningMessage(
-      `${groupName}: ${conflict} conflict(s), ${modified} modified, ${missing} missing on remote, ${errors} error(s).${pendingNotes(localOnly, localMissing)}`
-    );
-  } else if (conflict > 0) {
-    vscode.window.showWarningMessage(
-      `${groupName}: ${conflict} member(s) have conflicting remote changes.${pendingNotes(localOnly, localMissing)}`
-    );
-  } else if (modified > 0) {
-    vscode.window.showInformationMessage(
-      `${groupName}: ${modified} member(s) have local changes pending merge.${pendingNotes(localOnly, localMissing)}`
-    );
-  } else if (localMissing > 0) {
-    vscode.window.showWarningMessage(
-      `${groupName}:${pendingNotes(localOnly, localMissing)} Everything else is in sync.`
-    );
-  } else if (localOnly > 0) {
-    vscode.window.showInformationMessage(
-      `${groupName}: ${localOnly} new member(s) are not on the IBM i yet; everything else is in sync.`
-    );
+  const checked = parts.length > 0 ? parts.join(", ") : "nothing was checked";
+  const cancelled = skipped > 0 ? ` Cancelled: ${skipped} not checked.` : "";
+  const everythingInSync = inSync > 0 && parts.length === 1;
+  const text = everythingInSync
+    ? `${prefix}: all ${inSync} in sync.${cancelled}`
+    : `${prefix}: ${checked}.${cancelled}`;
+
+  if (errors > 0 || conflict > 0 || missing > 0 || localMissing > 0) {
+    vscode.window.showWarningMessage(text);
   } else {
-    vscode.window.showInformationMessage(
-      `${groupName}: all members are in sync.`
-    );
+    vscode.window.showInformationMessage(text);
   }
 }
 
@@ -402,11 +480,28 @@ function registerCommands(
           return;
         }
         try {
-          await mergeHandler.openMergeDiff(item.entry);
+          await mergeHandler.mergeBack(item.entry);
         } catch (err: any) {
           vscode.window.showErrorMessage(
             `Merge failed: ${err.message}`
           );
+        }
+      }
+    )
+  );
+
+  // Right-click Compare: always the plain two-way diff, whatever threeWayMerge is set to
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "ibmi-checkout.compareWithRemote",
+      async (item: TreeItemType) => {
+        if (item?.kind !== "member") {
+          return;
+        }
+        try {
+          await mergeHandler.openTwoWayDiff(item.entry);
+        } catch (err: any) {
+          vscode.window.showErrorMessage(`Compare failed: ${err.message}`);
         }
       }
     )
@@ -526,23 +621,32 @@ function registerCommands(
           async (progress, token) => {
             let succeeded = 0;
             let errors = 0;
-            let cancelled = false;
+            let done = 0;
+            const entries = selections.map((s) => s.entry);
 
-            for (let i = 0; i < selections.length; i++) {
-              if (token.isCancellationRequested) {
-                cancelled = true;
-                break;
-              }
-              const entry = selections[i].entry;
-              progress.report({ message: `${entry.memberName} (${i + 1}/${selections.length})` });
-              try {
-                await service.recheckout(entry);
-                succeeded++;
-              } catch (err: any) {
-                errors++;
-                outputChannel.appendLine(`[recheckout] Error for ${formatMemberPath(entry)}: ${err.message}`);
-              }
-            }
+            await mapWithLimit(entries, getParallelTransfers(), (entry) => service.recheckout(entry), {
+              isCancelled: () => token.isCancellationRequested,
+              onSettled: (index, result) => {
+                const entry = entries[index];
+                if (result.status === "skipped") {
+                  return;
+                }
+                if (result.status === "fulfilled") {
+                  succeeded++;
+                } else {
+                  errors++;
+                  outputChannel.appendLine(
+                    `[recheckout] Error for ${formatMemberPath(entry)}: ${(result.reason as any)?.message ?? result.reason}`
+                  );
+                }
+                done++;
+                progress.report({
+                  message: `${formatMemberName(entry)} (${done}/${entries.length})`,
+                  increment: 100 / entries.length,
+                });
+              },
+            });
+            const cancelled = token.isCancellationRequested && done < entries.length;
 
             if (cancelled) {
               vscode.window.showInformationMessage(
@@ -582,38 +686,11 @@ function registerCommands(
           {
             location: vscode.ProgressLocation.Notification,
             title: "Refreshing",
-            cancellable: false,
+            cancellable: true,
           },
-          async (progress) => {
-            const total = entries.length;
-            const { inSync, modified, conflict, missing, localOnly, localMissing, errors } =
-              await service.refreshAllRemoteStatus(progress);
-
-            if (errors > 0 || missing > 0) {
-              vscode.window.showWarningMessage(
-                `Refresh complete: ${inSync} in sync, ${modified} modified, ${conflict} conflict(s), ${missing} missing on remote, ${errors} error(s).${pendingNotes(localOnly, localMissing)}`
-              );
-            } else if (conflict > 0) {
-              vscode.window.showWarningMessage(
-                `${conflict} member(s) have conflicting remote changes. ${modified} have local-only changes.${pendingNotes(localOnly, localMissing)}`
-              );
-            } else if (modified > 0) {
-              vscode.window.showInformationMessage(
-                `${modified} member(s) have local changes pending merge. Remote is otherwise unchanged.${pendingNotes(localOnly, localMissing)}`
-              );
-            } else if (localMissing > 0) {
-              vscode.window.showWarningMessage(
-                `Refresh complete:${pendingNotes(localOnly, localMissing)} Everything else is in sync.`
-              );
-            } else if (localOnly > 0) {
-              vscode.window.showInformationMessage(
-                `${localOnly} new member(s) are not on the IBM i yet; the rest are in sync.`
-              );
-            } else {
-              vscode.window.showInformationMessage(
-                `All ${total} member(s) are in sync with the remote.`
-              );
-            }
+          async (progress, token) => {
+            const tally = await service.refreshAllRemoteStatus(progress, token);
+            showRefreshSummary("Refresh", tally);
           }
         );
       }
@@ -631,15 +708,16 @@ function registerCommands(
           {
             location: vscode.ProgressLocation.Notification,
             title: "Refreshing",
-            cancellable: false,
+            cancellable: true,
           },
-          async (progress) => {
+          async (progress, token) => {
             const tally = await service.refreshLibraryRemoteStatus(
               item.system,
               item.library,
-              progress
+              progress,
+              token
             );
-            showGroupRefreshSummary(item.library, tally);
+            showRefreshSummary(item.library, tally);
           }
         );
       }
@@ -658,16 +736,17 @@ function registerCommands(
           {
             location: vscode.ProgressLocation.Notification,
             title: "Refreshing",
-            cancellable: false,
+            cancellable: true,
           },
-          async (progress) => {
+          async (progress, token) => {
             const tally = await service.refreshSourceFileRemoteStatus(
               item.system,
               item.library,
               item.sourceFile,
-              progress
+              progress,
+              token
             );
-            showGroupRefreshSummary(groupName, tally);
+            showRefreshSummary(groupName, tally);
           }
         );
       }
@@ -692,6 +771,10 @@ function registerCommands(
           if (confirm !== "Run") {
             return;
           }
+        }
+
+        if ((await offerToSaveUnsaved(selections.map((s) => s.entry), "Run Action")) === "cancel") {
+          return;
         }
 
         for (const sel of selections) {
@@ -722,11 +805,11 @@ function registerCommands(
 
             if (result === "in-sync") {
               vscode.window.showInformationMessage(
-                `${memberPath} is in sync with the remote.`
+                `${memberPath} is in sync with the IBM i.`
               );
             } else if (result === "modified") {
               vscode.window.showInformationMessage(
-                `${memberPath} has local changes not yet merged back. Remote is unchanged.`
+                `${memberPath} has local changes only. The IBM i copy hasn't changed, so it's ready to upload.`
               );
             } else if (result === "remote-missing") {
               vscode.window.showErrorMessage(
@@ -738,9 +821,22 @@ function registerCommands(
               );
             } else if (result === "local-missing") {
               await promptMissingLocalFile(service, entry);
+            } else if (entry.localChanged === false) {
+              // Only the IBM i changed: nothing local to lose
+              const choice = await vscode.window.showInformationMessage(
+                `${memberPath} changed on the IBM i only. Your local copy hasn't changed, so re-checkout is safe.`,
+                "Re-checkout",
+                "Show Differences"
+              );
+              if (choice === "Re-checkout") {
+                await service.recheckout(entry);
+                vscode.window.showInformationMessage(`Re-checked out ${memberPath} from IBM i.`);
+              } else if (choice === "Show Differences") {
+                await mergeHandler.openTwoWayDiff(entry);
+              }
             } else {
               const choice = await vscode.window.showWarningMessage(
-                `${memberPath} has changed on the remote IBM i and differs from your local copy.`,
+                `${memberPath} changed locally and on the IBM i.`,
                 {
                   detail:
                     "Re-checkout will discard your local changes. Use Merge Back to review and combine the differences instead.",
@@ -755,7 +851,7 @@ function registerCommands(
                   `Re-checked out ${memberPath} from IBM i.`
                 );
               } else if (choice === "Merge Back") {
-                await mergeHandler.openMergeDiff(entry);
+                await mergeHandler.mergeBack(entry);
               }
             }
           } catch (err: any) {
@@ -779,38 +875,12 @@ function registerCommands(
           {
             location: vscode.ProgressLocation.Notification,
             title: "Refreshing",
-            cancellable: false,
+            cancellable: true,
           },
-          async (progress) => {
+          async (progress, token) => {
             const entries = selections.map((s) => s.entry);
-            const { inSync, modified, conflict, missing, localOnly, localMissing, errors } =
-              await service.refreshEntries(entries, progress);
-
-            if (errors > 0 || missing > 0) {
-              vscode.window.showWarningMessage(
-                `Refresh complete: ${inSync} in sync, ${modified} modified, ${conflict} conflict(s), ${missing} missing on remote, ${errors} error(s).${pendingNotes(localOnly, localMissing)}`
-              );
-            } else if (conflict > 0) {
-              vscode.window.showWarningMessage(
-                `${conflict} member(s) have conflicting remote changes. ${modified} have local-only changes.${pendingNotes(localOnly, localMissing)}`
-              );
-            } else if (modified > 0) {
-              vscode.window.showInformationMessage(
-                `${modified} member(s) have local changes pending merge. Remote is otherwise unchanged.${pendingNotes(localOnly, localMissing)}`
-              );
-            } else if (localMissing > 0) {
-              vscode.window.showWarningMessage(
-                `Refresh complete:${pendingNotes(localOnly, localMissing)} Everything else is in sync.`
-              );
-            } else if (localOnly > 0) {
-              vscode.window.showInformationMessage(
-                `${localOnly} new member(s) are not on the IBM i yet; the rest are in sync.`
-              );
-            } else {
-              vscode.window.showInformationMessage(
-                `All ${entries.length} member(s) are in sync with the remote.`
-              );
-            }
+            const tally = await service.refreshEntries(entries, progress, token);
+            showRefreshSummary("Refresh", tally);
           }
         );
       }
@@ -914,7 +984,7 @@ function registerCommands(
           "vscode.diff",
           localUri,
           rightUri,
-          `${item.entry.memberName}.${item.entry.extension.toUpperCase()} ↔ Active File`
+          `${formatMemberName(item.entry)} ↔ Active File`
         );
       }
     )
@@ -930,7 +1000,7 @@ function registerCommands(
         const leftUri = vscode.Uri.file(selectedForCompare.entry.localPath);
         const rightUri = vscode.Uri.file(item.entry.localPath);
         const leftLabel = `${selectedForCompare.entry.memberName}.${selectedForCompare.entry.extension.toUpperCase()}`;
-        const rightLabel = `${item.entry.memberName}.${item.entry.extension.toUpperCase()}`;
+        const rightLabel = `${formatMemberName(item.entry)}`;
         await vscode.commands.executeCommand(
           "vscode.diff",
           leftUri,
@@ -960,7 +1030,7 @@ function registerCommands(
           "vscode.diff",
           localUri,
           picks[0],
-          `${item.entry.memberName}.${item.entry.extension.toUpperCase()} ↔ Local File`
+          `${formatMemberName(item.entry)} ↔ Local File`
         );
       }
     )
@@ -986,7 +1056,7 @@ function registerCommands(
           "vscode.diff",
           localUri,
           ifsUri,
-          `${item.entry.memberName}.${item.entry.extension.toUpperCase()} ↔ IFS`
+          `${formatMemberName(item.entry)} ↔ IFS`
         );
       }
     )
@@ -1037,7 +1107,7 @@ function registerCommands(
         if (item?.kind !== "member") {
           return;
         }
-        const path = formatMemberPath(item.entry);
+        const path = formatQsysPath(item.entry);
         await vscode.env.clipboard.writeText(path);
         vscode.window.showInformationMessage(`Copied: ${path}`);
       }
@@ -1298,68 +1368,150 @@ async function updateLocalFolderSetting(folder: vscode.Uri): Promise<void> {
   await config.update("localFolder", folder.fsPath, target);
 }
 
-/** "lines 12, 40 and 41" / "lines 12, 40, 41, 52, 60 and 3 more" */
-function describeLineNumbers(lines: number[]): string {
-  if (lines.length === 1) {
-    return `line ${lines[0]}`;
+/**
+ * The source check results for the upload confirmation, or undefined when
+ * there's nothing to say. Member names are left out for a single member,
+ * since the message already names it.
+ */
+function describeSourceChecks(
+  entries: CheckedOutMember[],
+  results: SourceCheckResult[]
+): string | undefined {
+  const MAX_LINES = 15;
+  const single = entries.length === 1;
+  const out: string[] = [];
+  let problemMembers = 0;
+  let uncheckedMembers = 0;
+
+  results.forEach((result, i) => {
+    const entry = entries[i];
+    const ccsid = result.layout?.ccsid ?? 0;
+    if (result.problems.length > 0) {
+      problemMembers++;
+      if (!single) {
+        out.push(`${formatMemberPath(entry)}:`);
+      }
+      for (const p of result.problems) {
+        out.push(`${single ? "" : "  "}• ${describeProblem(p, ccsid)}`);
+      }
+    }
+    if (result.unchecked) {
+      uncheckedMembers++;
+      out.push(
+        single
+          ? `The pre-upload check couldn't run fully: ${result.unchecked}.`
+          : `${formatMemberPath(entry)}: the check couldn't run fully: ${result.unchecked}.`
+      );
+    }
+  });
+
+  if (out.length === 0) {
+    return undefined;
   }
-  if (lines.length <= 5) {
-    return `lines ${lines.slice(0, -1).join(", ")} and ${lines[lines.length - 1]}`;
+  const shown = out.length > MAX_LINES ? [...out.slice(0, MAX_LINES), "…"] : out;
+  const intro =
+    problemMembers > 0
+      ? "Possible problems found. You can still upload; afterwards the member is read back and anything cut off or replaced is reported."
+      : "You can still upload; afterwards the member is read back and anything cut off or replaced is reported.";
+  if (uncheckedMembers > 0 || problemMembers > 0) {
+    outputChannel.appendLine(`[check] ${out.join("\n[check] ")}`);
   }
-  return `lines ${lines.slice(0, 5).join(", ")} and ${lines.length - 5} more`;
+  return `${intro}\n\n${shown.join("\n")}`;
 }
 
 /**
  * Uploads local copies to the IBM i, creating members that aren't there yet.
- * Warns first about lines that are too long for the source file.
+ * Checks the source first (long lines, characters the CCSID can't store) and warns.
  */
 async function uploadEntries(service: CheckoutService, entries: CheckedOutMember[]): Promise<void> {
+  // Before the source check, which reads the saved files
+  const saved = await offerToSaveUnsaved(entries, "Upload");
+  if (saved === "cancel") {
+    return;
+  }
+  const unsavedNote =
+    saved === "unsaved"
+      ? " Your unsaved changes were not included. Save the file and upload again to send them."
+      : "";
+
   const toCreate = entries.filter((e) => service.needsRemoteCreate(e));
 
-  const lineLengths = new Map<string, number | undefined>();
-  const longLines: string[] = [];
-  for (const entry of entries) {
-    const found = await service.findLongLines(entry, lineLengths);
-    if (found) {
-      longLines.push(
-        `${formatMemberPath(entry)}: ${describeLineNumbers(found.lines)} (limit ${found.maxLength})`
-      );
-    }
-  }
-  const longLineDetail =
-    longLines.length > 0
-      ? `These lines are longer than the source file allows and will be cut off:\n${longLines.slice(0, 10).join("\n")}${longLines.length > 10 ? "\n…" : ""}`
-      : undefined;
+  // Source check: long lines and characters the CCSID can't store. Warns only;
+  // the upload's read-back afterwards is the backstop.
+  const layouts = new Map<string, Promise<SourceLayout>>();
+  const checks = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Window, title: "IBM i: checking source…" },
+    () => mapWithLimit(entries, getParallelTransfers(), (entry) => service.checkSource(entry, layouts))
+  );
+  const sourceCheckDetail = describeSourceChecks(
+    entries,
+    checks.map((c) => (c.status === "fulfilled" ? c.value : { problems: [], unchecked: "the check failed" }))
+  );
+
+  // Only mentioned when source dates are off, since that's the surprising case
+  const sourceDates = sourceDatesSupported();
+  const datesNote = sourceDates
+    ? ""
+    : " Source dates are not turned on for this connection in Code for IBM i, so all source dates will be reset.";
+  const mergeHandler = getMergeHandler();
 
   if (entries.length === 1) {
     const entry = entries[0];
     const memberPath = formatMemberPath(entry);
     const creating = toCreate.length === 1;
 
-    const action = creating ? "Create and Upload" : "Upload";
-    const confirm = await vscode.window.showWarningMessage(
-      creating
-        ? `Create ${memberPath} on the IBM i and upload your local copy?`
-        : `Upload local copy of ${memberPath} to the IBM i? This will overwrite the remote member and source dates will not be preserved.`,
-      { modal: true, detail: longLineDetail },
-      action
-    );
-    if (confirm !== action) {
-      return;
+    // A plain upload goes straight ahead; the confirmation is only for creating
+    // a member, source problems, or source dates being reset
+    if (creating || sourceCheckDetail || !sourceDates) {
+      const action = creating ? "Create and Upload" : "Upload";
+      const confirm = await vscode.window.showWarningMessage(
+        creating
+          ? `Create ${memberPath} on the IBM i and upload your local copy?`
+          : `Upload local copy of ${memberPath} to the IBM i? This replaces the remote member.${datesNote}`,
+        { modal: true, detail: sourceCheckDetail },
+        action
+      );
+      if (confirm !== action) {
+        return;
+      }
     }
 
     try {
-      const success = await service.uploadToRemote(entry);
-      if (success) {
-        vscode.window.showInformationMessage(
-          creating
-            ? `Created ${memberPath} on the IBM i.`
-            : `Successfully uploaded ${memberPath} to IBM i.`
-        );
-      } else {
-        vscode.window.showErrorMessage(
-          `Failed to upload ${memberPath} to IBM i.`
-        );
+      // Status-bar spinner, like Code for IBM i's "Saving"
+      const result = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: `IBM i: ${formatMemberName(entry)}` },
+        (progress) =>
+          service.uploadToRemote(entry, askAboutRemoteChanges, (step) =>
+            progress.report({ message: step })
+          )
+      );
+      switch (result.outcome) {
+        case "uploaded":
+          if (result.verifyProblem) {
+            outputChannel.show();
+            vscode.window.showWarningMessage(
+              `Uploaded ${memberPath}, but the IBM i copy doesn't match your local file: ${result.verifyProblem}. Your local file was not changed.`
+            );
+          } else {
+            vscode.window.showInformationMessage(
+              creating
+                ? `Created ${memberPath} on the IBM i.`
+                : `Uploaded ${memberPath} to IBM i${result.sourceDates ? " (source dates kept)" : ""}.${unsavedNote}`
+            );
+          }
+          await resyncAfterUpload(service, [entry]);
+          break;
+        case "unchanged":
+          vscode.window.showInformationMessage(
+            `${memberPath} on the IBM i already matches your saved local file. Nothing was uploaded.${unsavedNote}`
+          );
+          await resyncAfterUpload(service, [entry]);
+          break;
+        case "review":
+          await mergeHandler.mergeBack(entry);
+          break;
+        case "cancelled":
+          break;
       }
     } catch (err: any) {
       outputChannel.appendLine(`[upload] Error for ${memberPath}: ${err.message}`);
@@ -1373,18 +1525,30 @@ async function uploadEntries(service: CheckoutService, entries: CheckedOutMember
   const createNote =
     toCreate.length > 0 ? ` ${toCreate.length} of them will be created as new members.` : "";
   const confirm = await vscode.window.showWarningMessage(
-    `Upload ${entries.length} local files to the IBM i? This will overwrite the remote members and source dates will not be preserved.${createNote}`,
-    { modal: true, detail: longLineDetail },
+    `Upload ${entries.length} local files to the IBM i? This replaces the remote members.${datesNote}${createNote}`,
+    {
+      modal: true,
+      detail: [
+        "Members that were changed on the IBM i since you checked them out will be asked about one at a time.",
+        sourceCheckDetail,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    },
     "Upload All"
   );
   if (confirm !== "Upload All") {
     return;
   }
 
+  const toDiff: CheckedOutMember[] = [];
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: "Uploading to IBM i...", cancellable: true },
     async (progress, token) => {
-      let succeeded = 0;
+      let uploaded = 0;
+      let unchanged = 0;
+      let skipped = 0;
+      let mismatched = 0;
       let errors = 0;
       let cancelled = false;
 
@@ -1394,14 +1558,32 @@ async function uploadEntries(service: CheckoutService, entries: CheckedOutMember
           break;
         }
         const entry = entries[i];
-        progress.report({ message: `${entry.memberName} (${i + 1}/${entries.length})` });
+        const label = `${formatMemberName(entry)} (${i + 1}/${entries.length})`;
+        progress.report({ message: label });
         try {
-          const success = await service.uploadToRemote(entry);
-          if (success) {
-            succeeded++;
-          } else {
-            errors++;
-            outputChannel.appendLine(`[upload] Failed for ${formatMemberPath(entry)}`);
+          const result = await service.uploadToRemote(entry, askAboutRemoteChanges, (step) =>
+            progress.report({ message: `${label} — ${step}` })
+          );
+          switch (result.outcome) {
+            case "uploaded":
+              uploaded++;
+              if (result.verifyProblem) {
+                mismatched++;
+                outputChannel.appendLine(
+                  `[upload] ${formatMemberPath(entry)}: IBM i copy doesn't match the local file: ${result.verifyProblem}`
+                );
+              }
+              break;
+            case "unchanged":
+              unchanged++;
+              break;
+            case "review":
+              skipped++;
+              toDiff.push(entry);
+              break;
+            case "cancelled":
+              skipped++;
+              break;
           }
         } catch (err: any) {
           errors++;
@@ -1409,22 +1591,175 @@ async function uploadEntries(service: CheckoutService, entries: CheckedOutMember
         }
       }
 
+      const parts = [`Uploaded ${uploaded}/${entries.length} member(s) to IBM i.`];
+      if (unchanged > 0) {
+        parts.push(`${unchanged} already matched and weren't uploaded.`);
+      }
+      if (unsavedNote) {
+        parts.push("Unsaved changes were not included.");
+      }
+      if (skipped > 0) {
+        parts.push(`${skipped} changed on the IBM i and were skipped.`);
+      }
+      if (mismatched > 0) {
+        parts.push(`${mismatched} don't match your local copy after uploading.`);
+      }
+      if (errors > 0) {
+        parts.push(`${errors} error(s).`);
+      }
       if (cancelled) {
-        vscode.window.showInformationMessage(
-          `Upload cancelled. ${succeeded}/${entries.length} member(s) uploaded before cancelling.`
-        );
-      } else if (errors > 0) {
-        vscode.window.showWarningMessage(
-          `Uploaded ${succeeded}/${entries.length} member(s) to IBM i. ${errors} error(s) — see IBM i Checkout output panel.`
-        );
+        parts.unshift("Upload cancelled.");
+      }
+      if (mismatched > 0 || errors > 0) {
+        parts.push("See the IBM i Checkout output panel.");
         outputChannel.show();
+        vscode.window.showWarningMessage(parts.join(" "));
       } else {
-        vscode.window.showInformationMessage(
-          `Successfully uploaded ${succeeded} member(s) to IBM i.`
-        );
+        vscode.window.showInformationMessage(parts.join(" "));
       }
     }
   );
+
+  await resyncAfterUpload(
+    service,
+    entries.filter((e) => !toDiff.includes(e))
+  );
+
+  if (toDiff.length > 0 && threeWayMergeEnabled()) {
+    // One merge editor at a time: the next is offered when the previous closes
+    const names = toDiff.map((e) => formatMemberName(e));
+    const choice = await vscode.window.showWarningMessage(
+      `${toDiff.length} member(s) changed on the IBM i and weren't uploaded: ${names.slice(0, 5).join(", ")}${names.length > 5 ? ", …" : ""}`,
+      "Merge Next"
+    );
+    if (choice === "Merge Next") {
+      await mergeHandler.mergeEach(toDiff);
+    }
+    return;
+  }
+
+  for (const entry of toDiff) {
+    try {
+      await mergeHandler.mergeBack(entry);
+    } catch (err: any) {
+      vscode.window.showErrorMessage(`Couldn't open the diff for ${formatMemberPath(entry)}: ${err.message}`);
+    }
+  }
+}
+
+/**
+ * Runs the same check as Refresh Remote Status on members just uploaded, so
+ * the panel shows their real status (in sync, or still modified).
+ */
+async function resyncAfterUpload(service: CheckoutService, entries: CheckedOutMember[]): Promise<void> {
+  if (entries.length === 0) {
+    return;
+  }
+  try {
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Window, title: "IBM i: checking status…" },
+      () => service.refreshEntries(entries)
+    );
+  } catch (err: any) {
+    outputChannel.appendLine(`[upload] Status check after upload failed: ${err.message ?? err}`);
+  }
+}
+
+/** Open editors for these checkouts' local files that have unsaved edits. */
+function unsavedDocuments(entries: CheckedOutMember[]): vscode.TextDocument[] {
+  return vscode.workspace.textDocuments.filter(
+    (doc) =>
+      doc.isDirty &&
+      doc.uri.scheme === "file" &&
+      entries.some((entry) => isSamePath(doc.uri, vscode.Uri.file(entry.localPath)))
+  );
+}
+
+/**
+ * Before an action that works from the local files on disk, offers to save any
+ * of them with unsaved edits. Returns "cancel" if the user backs out, and
+ * "unsaved" if they chose to go ahead without saving.
+ */
+async function offerToSaveUnsaved(
+  entries: CheckedOutMember[],
+  action: string
+): Promise<"ok" | "unsaved" | "cancel"> {
+  const dirty = unsavedDocuments(entries);
+  if (dirty.length === 0) {
+    return "ok";
+  }
+
+  const names = dirty.map((doc) => doc.uri.path.split("/").pop() ?? doc.uri.fsPath);
+  const saveLabel = `Save and ${action}`;
+  const skipLabel = `${action} Without Saving`;
+  const choice = await vscode.window.showWarningMessage(
+    dirty.length === 1
+      ? `${names[0]} has unsaved changes.`
+      : `${dirty.length} files have unsaved changes.`,
+    {
+      modal: true,
+      detail:
+        (dirty.length > 1 ? `${names.slice(0, 10).join("\n")}${names.length > 10 ? "\n…" : ""}\n\n` : "") +
+        `${action} uses the saved file, so unsaved changes won't be included unless you save first.`,
+    },
+    saveLabel,
+    skipLabel
+  );
+
+  if (choice === skipLabel) {
+    return "unsaved";
+  }
+  if (choice !== saveLabel) {
+    return "cancel";
+  }
+
+  for (const doc of dirty) {
+    if (!(await doc.save())) {
+      vscode.window.showErrorMessage(`Couldn't save ${doc.uri.fsPath}. Nothing was done.`);
+      return "cancel";
+    }
+  }
+  return "ok";
+}
+
+/**
+ * Asked when a member changed on the IBM i since it was checked out or last
+ * uploaded. Overwriting needs a second confirmation.
+ */
+async function askAboutRemoteChanges(entry: CheckedOutMember): Promise<RemoteChangedChoice> {
+  const memberPath = formatMemberPath(entry);
+  // With three-way merge on, Merge opens the merge editor, and saving it is the upload
+  const review = threeWayMergeEnabled() ? "Merge" : "Show Differences";
+  const reviewDetail = threeWayMergeEnabled()
+    ? "Merge opens the merge editor. Tick the IBM i changes you want and save: that updates both the IBM i and your local copy."
+    : "Show Differences opens your local copy next to the IBM i member. Nothing is uploaded.";
+  const choice = await vscode.window.showWarningMessage(
+    `${memberPath} has been changed on the IBM i since you checked it out or last uploaded it.`,
+    {
+      modal: true,
+      detail:
+        `${reviewDetail}\n\n` +
+        "Overwrite Anyway replaces the IBM i version with your local copy, and the changes made on the IBM i will be lost.",
+    },
+    review,
+    "Overwrite Anyway"
+  );
+  if (choice === review) {
+    return "review";
+  }
+  if (choice !== "Overwrite Anyway") {
+    return "cancel";
+  }
+
+  const confirm = await vscode.window.showWarningMessage(
+    `Overwrite ${memberPath} on the IBM i with your local copy?`,
+    {
+      modal: true,
+      detail: "The changes made on the IBM i since your checkout or last upload will be lost. This can't be undone.",
+    },
+    "Overwrite"
+  );
+  return confirm === "Overwrite" ? "overwrite" : "cancel";
 }
 
 async function fileExists(fsPath: string): Promise<boolean> {
@@ -1582,28 +1917,42 @@ async function checkoutMembersBatch(
     async (progress, token) => {
       let succeeded = 0;
       let errors = 0;
-      let cancelled = false;
+      let done = 0;
+      const total = memberInfoList.length;
 
-      for (let i = 0; i < memberInfoList.length; i++) {
-        if (token.isCancellationRequested) {
-          cancelled = true;
-          break;
+      // Several at a time (parallelTransfers setting). No prompts happen in
+      // here: the re-download question was answered above.
+      await mapWithLimit(
+        memberInfoList,
+        getParallelTransfers(),
+        (m) =>
+          service.checkoutMember(m.library, m.sourceFile, m.memberName, m.extension, {
+            redownloadBehavior,
+            suppressAutoOpen: true,
+            memberText: m.text,
+          }),
+        {
+          isCancelled: () => token.isCancellationRequested,
+          onSettled: (index, result) => {
+            const m = memberInfoList[index];
+            if (result.status === "skipped") {
+              return;
+            }
+            if (result.status === "fulfilled") {
+              succeeded++;
+            } else {
+              const message = (result.reason as any)?.message ?? String(result.reason);
+              if (message !== "Checkout cancelled") {
+                errors++;
+                outputChannel.appendLine(`[checkout] Error for ${m.library}/${m.sourceFile}(${formatMemberName(m)}): ${message}`);
+              }
+            }
+            done++;
+            progress.report({ message: `${formatMemberName(m)} (${done}/${total})`, increment: 100 / total });
+          },
         }
-        const m = memberInfoList[i];
-        progress.report({ message: `${m.memberName} (${i + 1}/${memberInfoList.length})` });
-        try {
-          await service.checkoutMember(
-            m.library, m.sourceFile, m.memberName, m.extension,
-            { redownloadBehavior, suppressAutoOpen: true, memberText: m.text }
-          );
-          succeeded++;
-        } catch (err: any) {
-          if (err.message !== "Checkout cancelled") {
-            errors++;
-            outputChannel.appendLine(`[checkout] Error for ${m.memberName}: ${err.message}`);
-          }
-        }
-      }
+      );
+      const cancelled = token.isCancellationRequested && done < total;
 
       if (cancelled) {
         vscode.window.showInformationMessage(
