@@ -328,9 +328,19 @@ export class CheckoutService {
     }
 
     let status: "in-sync" | "modified" | "conflict";
-    // In sync means the same records, blank lines at the end included, so it
-    // agrees with what the diff shows (the hash ignores them)
-    if (this.sameRecords(localContent, remoteContent, localUri)) {
+    // In sync means the same records, or text that differs only in blank lines
+    // at the end (the hash ignores those). The second case covers a member whose
+    // last record is blank: Code for IBM i shows it as a final line ending, so
+    // copying the IBM i side of the diff into the local file gives a file that
+    // looks identical but reads as one record shorter. Calling that a conflict
+    // would leave it stuck there after a complete two-way merge.
+    const sameRecords = this.sameRecords(localContent, remoteContent, localUri);
+    if (sameRecords || localHash === remoteHash) {
+      if (!sameRecords) {
+        this.log.appendLine(
+          `[refresh] ${memberPath}  local and IBM i differ only in blank lines at the end; treated as in sync`
+        );
+      }
       status = "in-sync";
       if (!remoteUnchanged) {
         // Both sides agree on a newer version (e.g. saved on the IBM i from the

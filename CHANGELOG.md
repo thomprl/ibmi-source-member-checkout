@@ -1,5 +1,10 @@
 # Change Log
 
+# 1.0.6
+
+**Fixed**
+- **A member could stay in conflict after a complete two-way merge.** When the member's last record is blank, Code for IBM i shows it as a final line ending. Copying the IBM i side of the diff into your local file then gave a file that looked identical but was read as one record shorter, so Refresh kept reporting a conflict. Local and IBM i copies that differ only in blank lines at the end now count as in sync, and the IBM i copy becomes the new original. Merge Back treats them the same way.
+
 # 1.0.5
 
 **New**

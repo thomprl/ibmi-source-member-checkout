@@ -173,7 +173,9 @@ export class MergeHandler implements vscode.Disposable {
     const localHash = hash(local);
     const remoteHash = hash(remote);
 
-    if (this.service.sameRecords(local, remote, localUri)) {
+    // Differing only in blank lines at the end (equal hashes) counts as the
+    // same, as in the status check: nothing there to merge
+    if (this.service.sameRecords(local, remote, localUri) || localHash === remoteHash) {
       // An open editor with unsaved edits may match while the file on disk doesn't
       if (!isDirty(localUri)) {
         await this.service.markInSync(entry, remote);
